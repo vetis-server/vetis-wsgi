@@ -13,15 +13,20 @@ publish = true
 rust-version = "1.85.0"
 
 [features]
-default = []
+default = ["runtime-tokio"]
+
+runtime-tokio = ["dep:vetis-tokio", "dep:tokio"]
 
 [dependencies]
+cel = "0.16.0"
 crossfire = "3.1.23"
 http = "1.6.0"
 hyper-body-utils = { version = "0.1.21", default-features = false }
 pyo3 = "0.30.1"
 pyo3-async-runtimes = "0.30.0"
+serde = { version = "1.0.228", features = ["derive", "rc"] }
+tracing = "0.1.44"
 typetag = "0.2.22"
-tokio = { version = "1.54.1", features = ["io-util"], default-features = false }
+tokio = { version = "1.54.1", features = ["io-util"], optional = true, default-features = false }
 vetis = { path = "../vetis/vetis" }
-vetis-tokio = { path = "../vetis-tokio", optional = true, default-features = false }
+vetis-tokio = { path = "../vetis-tokio", optional = true }

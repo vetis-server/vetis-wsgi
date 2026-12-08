@@ -1,214 +1,259 @@
 #![doc = include_str!("../README.md")]
 #![deny(missing_docs)]
-use crossfire::oneshot;
-use http::{HeaderMap, HeaderName, HeaderValue, StatusCode};
-use hyper_body_utils::HttpBody;
-use log::error;
-use pyo3::{
-    Py, PyAny, PyErr, PyResult, Python, intern,
-    types::{PyAnyMethods, PyDict, PyDictMethods, PyIterator, PyModule, PyModuleMethods},
-};
-use std::{ffi::CString, fs, future::Future, path::Path, pin::Pin, sync::Arc};
-use tokio::task::spawn_blocking;
+use cel::Context;
+use http::{HeaderValue, StatusCode, header::LOCATION};
+use serde::{Deserialize, Serialize};
 use vetis::{
-    Request, Response,
-    errors::{HostError, VetisError},
+    Request, Response, Str, ToCompactString as _, VetisFutureResult, VetisHook, VetisResult,
+    errors::{ConfigError, VetisError},
+    hook::{Hook, HookConfig, HookPhase},
+    matcher::{Matcher, MatcherConfig},
 };
-
-use crate::callback::StartResponse;
 
 /// WSGI worker implementation
-pub mod callback;
+mod callback;
 mod tests;
+mod worker;
 
-/// WSGI worker10
-pub struct WsgiWorker {
-    func: Arc<Py<PyAny>>,
-    env: Arc<Py<PyDict>>,
+/// Builder for creating `WsgiHookConfig` instances.
+#[derive(Deserialize)]
+pub struct WsgiHookConfigBuilder<'a> {
+    matcher: Option<Box<dyn MatcherConfig>>,
+    target: &'a str,
+    code: &'a str,
 }
 
-impl WsgiWorker {
-    /// Create a new WSGI worker
-    pub fn new(directory: String, target: String) -> Result<WsgiWorker, VetisError> {
-        let directory = Path::new(&directory);
-        let target = target.split_once(":");
-        let (module, app) = target.unwrap();
+impl<'a> WsgiHookConfigBuilder<'a> {
+    /// Allow set a matcher
+    ///
+    /// # Returns
+    ///
+    /// * `Self` - The builder.
+    pub fn matcher<M>(mut self, matcher: M) -> Self
+    where
+        M: MatcherConfig + Send + Sync + 'static,
+    {
+        self.matcher = Some(Box::new(matcher));
+        self
+    }
 
-        let code = fs::read_to_string(directory.join(format!("{}.py", module)));
-        let code = match code {
-            Ok(code) => code,
-            Err(e) => {
-                error!("Failed to read script from file: {}", e);
-                return Err(VetisError::Host(HostError::Interface(e.to_string())));
-            }
-        };
+    /// Allow set redirection target.
+    ///
+    /// # Arguments
+    ///
+    /// * `target` - Wsgiect to this uri
+    ///
+    /// # Returns
+    ///
+    /// * `Self` - The builder.
+    pub fn target(mut self, target: &'a str) -> Self {
+        self.target = target;
+        self
+    }
 
-        let code = CString::new(code);
-        let code = match code {
-            Ok(code) => code,
-            Err(e) => {
-                error!("Failed to initialize script: {}", e);
-                return Err(VetisError::Host(HostError::Interface(e.to_string())));
-            }
-        };
+    /// Allow set redirect code.
+    ///
+    /// # Arguments
+    ///
+    /// * `code` - How to redirect
+    ///
+    /// # Returns
+    ///
+    /// * `Self` - The builder.
+    pub fn code(mut self, code: &'a str) -> Self {
+        self.code = code;
+        self
+    }
 
-        let app = Python::attach(|py| {
-            let script_module = PyModule::from_code(py, &code, c"main.py", c"main")?;
-            let app = script_module.getattr(app)?;
-            script_module.add_class::<StartResponse>()?;
+    /// Build the `WsgiHookConfig` with the configured settings.
+    ///
+    /// # Returns
+    ///
+    /// * `VetisResult<WsgiHookConfig>` - The `WsgiHookConfig` with the configured settings.
+    pub fn build(self) -> VetisResult<WsgiHookConfig> {
+        if self
+            .target
+            .is_empty()
+        {
+            return Err(VetisError::config(ConfigError::Hook(
+                "Target cannot be empty".to_compact_string(),
+            )));
+        }
 
-            let environ = PyDict::new(py);
-            environ.set_item(intern!(py, "wsgi.version"), [1, 0])?;
-            environ.set_item(intern!(py, "wsgi.multithread"), "false")?;
-            environ.set_item(intern!(py, "wsgi.multiprocess"), "false")?;
-            environ.set_item(intern!(py, "wsgi.run_once"), "false")?;
-            environ.set_item(intern!(py, "SERVER_NAME"), "localhost")?;
-            environ.set_item(intern!(py, "SERVER_PORT"), "8080")?;
-            environ.set_item(intern!(py, "SERVER_PROTOCOL"), "HTTP/1.1")?;
-            environ.set_item(intern!(py, "SERVER_SOFTWARE"), "Vetis")?;
-            Ok::<(Py<PyAny>, Py<PyDict>), PyErr>((app.unbind(), environ.unbind()))
-        });
-
-        let (func, env) = app.unwrap();
-        Ok(WsgiWorker { func: Arc::new(func), env: Arc::new(env) })
+        Ok(WsgiHookConfig {
+            matcher: self.matcher,
+            target: self
+                .target
+                .to_compact_string(),
+            code: self
+                .code
+                .to_compact_string(),
+        })
     }
 }
 
-impl InterfaceWorker for WsgiWorker {
-    /// Handle a request
-    fn handle(
-        &self,
-        request: Arc<Request>,
-        _uri: Arc<String>,
-    ) -> Pin<Box<dyn Future<Output = Result<Response, VetisError>> + Send + 'static>> {
-        let (tx, rx) = oneshot::oneshot::<(String, Vec<(String, String)>)>();
-        let request = request.clone();
-        let func = self.func.clone();
-        let env = self.env.clone();
+/// Configuration for a proxy path.
+#[derive(Clone, Serialize, Deserialize, Debug)]
+pub struct WsgiHookConfig {
+    matcher: Option<Box<dyn MatcherConfig>>,
+    target: Str,
+    code: Str,
+}
 
+#[typetag::serde(name = "redir")]
+impl HookConfig for WsgiHookConfig {
+    fn matcher(&self) -> Option<&dyn MatcherConfig> {
+        self.matcher
+            .as_ref()
+            .map(|m| m.as_ref())
+    }
+
+    fn boxed_clone(&self) -> Box<dyn HookConfig> {
+        Box::new(self.clone())
+    }
+
+    fn boxed_hook(&self) -> Box<dyn VetisHook> {
+        Box::new(WsgiHook::new(self.clone()))
+    }
+}
+
+impl WsgiHookConfig {
+    /// Creates a new `WsgiHookConfigBuilder` with default settings.
+    ///
+    /// # Returns
+    ///
+    /// * `WsgiHookConfigBuilder` - The builder.
+    pub fn builder<'a>() -> WsgiHookConfigBuilder<'a> {
+        WsgiHookConfigBuilder { matcher: None, target: "http://localhost:8080", code: "temporary" }
+    }
+
+    /// Returns the target of the proxy path.
+    ///
+    /// # Returns
+    ///
+    /// * `&str` - The target of the proxy path.
+    pub fn target(&self) -> &str {
+        &self.target
+    }
+
+    /// Returns mutable target of the proxy path.
+    ///
+    /// # Returns
+    ///
+    /// * `&mut Str` - The mutable target of the proxy path.
+    pub fn target_mut(&mut self) -> &mut Str {
+        &mut self.target
+    }
+
+    /// Returns the code of the proxy path.
+    ///
+    /// # Returns
+    ///
+    /// * `&str` - The code of the proxy path.
+    pub fn code(&self) -> &str {
+        &self.code
+    }
+
+    /// Returns mutable code of the proxy path.
+    ///
+    /// # Returns
+    ///
+    /// * `&mut Str` - The mutable code of the proxy path.
+    pub fn code_mut(&mut self) -> &mut Str {
+        &mut self.code
+    }
+}
+
+/// Proxy path
+pub struct WsgiHook {
+    config: WsgiHookConfig,
+    matcher: Option<Box<dyn Matcher>>,
+}
+
+unsafe impl Send for WsgiHook {}
+unsafe impl Sync for WsgiHook {}
+
+impl WsgiHook {
+    /// Create a new redir hook with provided configuration
+    ///
+    /// # Arguments
+    ///
+    /// * `config` - The redir hook configuration
+    ///
+    /// # Returns
+    ///
+    /// * `WsgiHook` - The redir hook
+    pub fn new(config: WsgiHookConfig) -> WsgiHook {
+        WsgiHook { matcher: None, config }
+    }
+
+    /// Return reference to the hook configuration
+    pub fn config(&self) -> &WsgiHookConfig {
+        &self.config
+    }
+
+    /// Return mutable reference to the hook configuration
+    pub fn config_mut(&mut self) -> &mut WsgiHookConfig {
+        &mut self.config
+    }
+}
+
+impl Hook for WsgiHook {
+    fn init<'a>(&'a mut self) -> VetisFutureResult<'a, ()> {
         Box::pin(async move {
-            let response_body = spawn_blocking(move || {
-                let path = request.uri().path();
-
-                let method = request
-                    .method()
-                    .as_str();
-
-                let query_string = request
-                    .uri()
-                    .query()
-                    .unwrap_or_default();
-
-                let content_type = match request
-                    .headers()
-                    .get(http::header::CONTENT_TYPE)
-                {
-                    Some(content_type) => content_type
-                        .to_str()
-                        .unwrap_or_default(),
-                    None => "application/json",
-                };
-
-                let content_length = match request
-                    .headers()
-                    .get(http::header::CONTENT_LENGTH)
-                {
-                    Some(content_length) => content_length
-                        .to_str()
-                        .unwrap_or_default(),
-                    None => "0",
-                };
-
-                let callback = StartResponse::new(Some(tx));
-
-                Python::attach(|py| {
-                    let func = func.bind(py);
-                    let environ = env.bind(py);
-                    environ.set_item(intern!(py, "wsgi.url_scheme"), "https")?;
-                    environ.set_item(intern!(py, "wsgi.input"), "")?;
-                    environ.set_item(intern!(py, "wsgi.errors"), "")?;
-                    environ.set_item(intern!(py, "REQUEST_METHOD"), method)?;
-                    environ.set_item(intern!(py, "QUERY_STRING"), query_string)?;
-                    environ.set_item(intern!(py, "PATH_INFO"), path)?;
-                    environ.set_item(intern!(py, "CONTENT_TYPE"), content_type)?;
-                    environ.set_item(intern!(py, "CONTENT_LENGTH"), content_length)?;
-                    let response_body = func.call1((environ, callback))?;
-                    let iter = response_body
-                        .cast::<PyIterator>()?
-                        .into_iter();
-                    let bytes = iter
-                        .map(|item| item?.extract::<Vec<u8>>())
-                        .collect::<PyResult<Vec<Vec<u8>>>>()?;
-                    Ok::<Vec<u8>, PyErr>(
-                        bytes
-                            .first()
-                            .cloned()
-                            .unwrap_or_default(),
-                    )
-                })
-            })
-            .await;
-
-            #[cfg(feature = "tokio-rt")]
-            let response_body = match response_body {
-                Ok(body) => body,
-                Err(e) => {
-                    error!("Failed to run script: {}", e);
-                    return Err(VetisError::Host(HostError::Interface(e.to_string())));
-                }
-            };
-
-            let channel_result = rx.await;
-            let (status, headers) = match channel_result {
-                Ok(data) => data,
-                Err(e) => {
-                    error!("Failed to run script: {}", e);
-                    return Err(VetisError::Host(HostError::Interface(e.to_string())));
-                }
-            };
-
-            let status_str = match status
-                .split_whitespace()
-                .next()
-            {
-                Some(str) => str,
-                None => {
-                    return Err(VetisError::Host(HostError::Interface(
-                        "Invalid status message".to_string(),
-                    )));
-                }
-            };
-
-            let status_code = match status_str.parse::<StatusCode>() {
-                Ok(code) => code,
-                Err(_) => {
-                    return Err(VetisError::Host(HostError::Interface(
-                        "Invalid status code".to_string(),
-                    )));
-                }
-            };
-
-            // Need performance improvement, maybe specialize?
-            let headers = headers
-                .into_iter()
-                .fold(HeaderMap::new(), |mut map, (key, value)| {
-                    map.insert(
-                        HeaderName::from_bytes(key.as_bytes()).unwrap(),
-                        HeaderValue::from_bytes(value.as_bytes()).unwrap(),
-                    );
-                    map
-                });
-
-            match response_body {
-                Ok(body) => Ok(Response::builder()
-                    .status(status_code)
-                    .headers(headers)
-                    .body(HttpBody::from_bytes(&body))),
-                Err(e) => {
-                    error!("Failed to run script: {}", e);
-                    Err(VetisError::Host(HostError::Interface(e.to_string())))
-                }
-            }
+            let matcher = self
+                .config
+                .matcher()
+                .map(|matcher_config| matcher_config.boxed_matcher());
+            self.matcher = matcher;
+            Ok(())
         })
+    }
+
+    fn has_matches(&self, context: &Context) -> bool {
+        if let Some(matcher) = &self.matcher { matcher.is_match(context) } else { true }
+    }
+
+    fn phase(&self) -> HookPhase {
+        HookPhase::Rewrite
+    }
+
+    fn matcher_mut(&mut self) -> Option<&mut Box<dyn Matcher>> {
+        self.matcher
+            .as_mut()
+    }
+
+    fn handle<'a>(
+        &'a self,
+        request: Request,
+        _response: Option<Response>,
+    ) -> VetisFutureResult<'a, (Request, Option<Response>)> {
+        let future = async move {
+            let status = match self
+                .config
+                .code
+                .as_str()
+            {
+                "temporary" => StatusCode::TEMPORARY_REDIRECT,
+                "permanent" => StatusCode::PERMANENT_REDIRECT,
+                "html" => StatusCode::OK,
+                code => code
+                    .parse::<StatusCode>()
+                    .map_err(|e| VetisError::hook(e.to_compact_string()))?,
+            };
+
+            let header_value = HeaderValue::from_bytes(
+                self.config
+                    .target
+                    .as_bytes(),
+            )
+            .map_err(|e| VetisError::hook(e.to_compact_string()))?;
+            let response = Response::builder()
+                .header(LOCATION, header_value)
+                .status(status)
+                .empty();
+            Ok((request, Some(response)))
+        };
+        Box::pin(future)
     }
 }

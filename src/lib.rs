@@ -1,7 +1,7 @@
 #![doc = include_str!("../README.md")]
 #![deny(missing_docs)]
 use cel::Context;
-use http::{HeaderValue, StatusCode, header::LOCATION};
+use http::StatusCode;
 use serde::{Deserialize, Serialize};
 use vetis::{
     Request, Response, Str, ToCompactString as _, VetisFutureResult, VetisHook, VetisResult,
@@ -37,44 +37,21 @@ impl<'a> WsgiHookConfigBuilder<'a> {
         self
     }
 
-    /// Allow set redirection target.
-    ///
-    /// # Arguments
-    ///
-    /// * `target` - Wsgiect to this uri
-    ///
-    /// # Returns
-    ///
-    /// * `Self` - The builder.
+    /// Allow set WSGI application target.
     pub fn target(mut self, target: &'a str) -> Self {
         self.target = target;
         self
     }
 
-    /// Allow set redirect code.
-    ///
-    /// # Arguments
-    ///
-    /// * `code` - How to redirect
-    ///
-    /// # Returns
-    ///
-    /// * `Self` - The builder.
+    /// Allow set WSGI application directory.
     pub fn code(mut self, code: &'a str) -> Self {
         self.code = code;
         self
     }
 
     /// Build the `WsgiHookConfig` with the configured settings.
-    ///
-    /// # Returns
-    ///
-    /// * `VetisResult<WsgiHookConfig>` - The `WsgiHookConfig` with the configured settings.
     pub fn build(self) -> VetisResult<WsgiHookConfig> {
-        if self
-            .target
-            .is_empty()
-        {
+        if self.target.is_empty() {
             return Err(VetisError::config(ConfigError::Hook(
                 "Target cannot be empty".to_compact_string(),
             )));
@@ -82,17 +59,13 @@ impl<'a> WsgiHookConfigBuilder<'a> {
 
         Ok(WsgiHookConfig {
             matcher: self.matcher,
-            target: self
-                .target
-                .to_compact_string(),
-            code: self
-                .code
-                .to_compact_string(),
+            target: self.target.to_compact_string(),
+            code: self.code.to_compact_string(),
         })
     }
 }
 
-/// Configuration for a proxy path.
+/// Configuration for a WSGI application hook.
 #[derive(Clone, Serialize, Deserialize, Debug)]
 pub struct WsgiHookConfig {
     matcher: Option<Box<dyn MatcherConfig>>,
@@ -100,12 +73,10 @@ pub struct WsgiHookConfig {
     code: Str,
 }
 
-#[typetag::serde(name = "redir")]
+#[typetag::serde(name = "wsgi")]
 impl HookConfig for WsgiHookConfig {
     fn matcher(&self) -> Option<&dyn MatcherConfig> {
-        self.matcher
-            .as_ref()
-            .map(|m| m.as_ref())
+        self.matcher.as_ref().map(|matcher| matcher.as_ref())
     }
 
     fn boxed_clone(&self) -> Box<dyn HookConfig> {
@@ -119,52 +90,32 @@ impl HookConfig for WsgiHookConfig {
 
 impl WsgiHookConfig {
     /// Creates a new `WsgiHookConfigBuilder` with default settings.
-    ///
-    /// # Returns
-    ///
-    /// * `WsgiHookConfigBuilder` - The builder.
     pub fn builder<'a>() -> WsgiHookConfigBuilder<'a> {
-        WsgiHookConfigBuilder { matcher: None, target: "http://localhost:8080", code: "temporary" }
+        WsgiHookConfigBuilder { matcher: None, target: "main:app", code: "." }
     }
 
-    /// Returns the target of the proxy path.
-    ///
-    /// # Returns
-    ///
-    /// * `&str` - The target of the proxy path.
+    /// Returns the WSGI application target (`module:application`).
     pub fn target(&self) -> &str {
         &self.target
     }
 
-    /// Returns mutable target of the proxy path.
-    ///
-    /// # Returns
-    ///
-    /// * `&mut Str` - The mutable target of the proxy path.
+    /// Returns mutable WSGI application target.
     pub fn target_mut(&mut self) -> &mut Str {
         &mut self.target
     }
 
-    /// Returns the code of the proxy path.
-    ///
-    /// # Returns
-    ///
-    /// * `&str` - The code of the proxy path.
+    /// Returns the WSGI application directory.
     pub fn code(&self) -> &str {
         &self.code
     }
 
-    /// Returns mutable code of the proxy path.
-    ///
-    /// # Returns
-    ///
-    /// * `&mut Str` - The mutable code of the proxy path.
+    /// Returns mutable WSGI application directory.
     pub fn code_mut(&mut self) -> &mut Str {
         &mut self.code
     }
 }
 
-/// Proxy path
+/// WSGI application hook.
 pub struct WsgiHook {
     config: WsgiHookConfig,
     matcher: Option<Box<dyn Matcher>>,
@@ -174,25 +125,17 @@ unsafe impl Send for WsgiHook {}
 unsafe impl Sync for WsgiHook {}
 
 impl WsgiHook {
-    /// Create a new redir hook with provided configuration
-    ///
-    /// # Arguments
-    ///
-    /// * `config` - The redir hook configuration
-    ///
-    /// # Returns
-    ///
-    /// * `WsgiHook` - The redir hook
+    /// Create a WSGI hook with the provided configuration.
     pub fn new(config: WsgiHookConfig) -> WsgiHook {
         WsgiHook { matcher: None, config }
     }
 
-    /// Return reference to the hook configuration
+    /// Return reference to the hook configuration.
     pub fn config(&self) -> &WsgiHookConfig {
         &self.config
     }
 
-    /// Return mutable reference to the hook configuration
+    /// Return mutable reference to the hook configuration.
     pub fn config_mut(&mut self) -> &mut WsgiHookConfig {
         &mut self.config
     }
@@ -201,26 +144,27 @@ impl WsgiHook {
 impl Hook for WsgiHook {
     fn init<'a>(&'a mut self) -> VetisFutureResult<'a, ()> {
         Box::pin(async move {
-            let matcher = self
+            self.matcher = self
                 .config
                 .matcher()
-                .map(|matcher_config| matcher_config.boxed_matcher());
-            self.matcher = matcher;
+                .map(|config| config.boxed_matcher());
+            worker::register_pool(self.config.code.to_string(), self.config.target.to_string())?;
             Ok(())
         })
     }
 
     fn has_matches(&self, context: &Context) -> bool {
-        if let Some(matcher) = &self.matcher { matcher.is_match(context) } else { true }
+        self.matcher
+            .as_ref()
+            .is_none_or(|matcher| matcher.is_match(context))
     }
 
     fn phase(&self) -> HookPhase {
-        HookPhase::Rewrite
+        HookPhase::Content
     }
 
     fn matcher_mut(&mut self) -> Option<&mut Box<dyn Matcher>> {
-        self.matcher
-            .as_mut()
+        self.matcher.as_mut()
     }
 
     fn handle<'a>(
@@ -228,32 +172,14 @@ impl Hook for WsgiHook {
         request: Request,
         _response: Option<Response>,
     ) -> VetisFutureResult<'a, (Request, Option<Response>)> {
-        let future = async move {
-            let status = match self
-                .config
-                .code
-                .as_str()
-            {
-                "temporary" => StatusCode::TEMPORARY_REDIRECT,
-                "permanent" => StatusCode::PERMANENT_REDIRECT,
-                "html" => StatusCode::OK,
-                code => code
-                    .parse::<StatusCode>()
-                    .map_err(|e| VetisError::hook(e.to_compact_string()))?,
-            };
-
-            let header_value = HeaderValue::from_bytes(
-                self.config
-                    .target
-                    .as_bytes(),
+        Box::pin(async move {
+            let response = worker::handle(
+                self.config.code.as_str(),
+                self.config.target.as_str(),
+                &request,
             )
-            .map_err(|e| VetisError::hook(e.to_compact_string()))?;
-            let response = Response::builder()
-                .header(LOCATION, header_value)
-                .status(status)
-                .empty();
+            .await?;
             Ok((request, Some(response)))
-        };
-        Box::pin(future)
+        })
     }
 }

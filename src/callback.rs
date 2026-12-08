@@ -1,11 +1,11 @@
+use std::sync::mpsc;
+
 use pyo3::{
     Bound, PyResult, pyclass, pymethods,
     types::{PyBytes, PyBytesMethods},
 };
 
-use crossfire::oneshot;
-
-pub(crate) type WsgiMessageSender = oneshot::TxOneshot<(String, Vec<(String, String)>)>;
+pub(crate) type WsgiMessageSender = mpsc::Sender<(String, Vec<(String, String)>)>;
 
 #[pyclass]
 pub(crate) struct Write {
@@ -15,8 +15,7 @@ pub(crate) struct Write {
 #[pymethods]
 impl Write {
     fn __call__(&mut self, data: Bound<'_, PyBytes>) -> PyResult<()> {
-        self.data
-            .extend_from_slice(data.as_bytes());
+        self.data.extend_from_slice(data.as_bytes());
         Ok(())
     }
 }
@@ -36,7 +35,7 @@ impl StartResponse {
 impl StartResponse {
     fn __call__(&mut self, status: String, headers: Vec<(String, String)>) -> PyResult<()> {
         if let Some(sender) = self.sender.take() {
-            sender.send((status, headers));
+            let _ = sender.send((status, headers));
         }
         Ok(())
     }

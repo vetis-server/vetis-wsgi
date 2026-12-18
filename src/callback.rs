@@ -15,7 +15,8 @@ pub(crate) struct Write {
 #[pymethods]
 impl Write {
     fn __call__(&mut self, data: Bound<'_, PyBytes>) -> PyResult<()> {
-        self.data.extend_from_slice(data.as_bytes());
+        self.data
+            .extend_from_slice(data.as_bytes());
         Ok(())
     }
 }

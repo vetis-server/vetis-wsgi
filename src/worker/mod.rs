@@ -1,28 +1,15 @@
-use crate::callback::StartResponse;
+use crate::{callback::StartResponse, worker::pool::WORKER_POOLS};
 use crossfire::oneshot;
 use http::{HeaderMap, HeaderName, HeaderValue, StatusCode};
 use pyo3::{
-    Py, PyAny, PyErr, PyResult, Python, intern,
+    Py, PyAny, PyResult, Python, intern,
     types::{PyAnyMethods, PyDict, PyDictMethods, PyIterator, PyModule, PyModuleMethods},
 };
-use std::{
-    ffi::CString,
-    fs,
-    path::Path,
-    sync::{
-        Arc, Mutex, OnceLock,
-        atomic::{AtomicUsize, Ordering},
-        mpsc,
-    },
-    thread,
-};
+use std::{ffi::CString, fs, path::Path, sync::mpsc};
 use tracing::error;
 use vetis::{Request, Response, VetisResult, errors::VetisError};
 
-/// The process-wide set of WSGI worker pools, indexed by application directory and target.
-static WORKER_POOLS: OnceLock<Mutex<HashMapKeyedPools>> = OnceLock::new();
-
-type HashMapKeyedPools = std::collections::HashMap<(String, String), Arc<WsgiWorkerPool>>;
+pub(crate) mod pool;
 
 struct WsgiRequest {
     method: String,
@@ -35,81 +22,6 @@ struct WsgiRequest {
 struct WorkerMessage {
     request: WsgiRequest,
     response: oneshot::TxOneshot<VetisResult<Response>>,
-}
-
-pub(crate) struct WsgiWorkerPool {
-    workers: Vec<mpsc::Sender<WorkerMessage>>,
-    next_worker: AtomicUsize,
-}
-
-impl WsgiWorkerPool {
-    fn new(directory: String, target: String) -> VetisResult<Self> {
-        let count = thread::available_parallelism()
-            .map(usize::from)
-            .unwrap_or(1)
-            .max(1);
-        let mut workers = Vec::with_capacity(count);
-
-        for _ in 0..count {
-            let worker = WsgiWorker::new(directory.clone(), target.clone())?;
-            let (sender, receiver) = mpsc::channel::<WorkerMessage>();
-            thread::Builder::new()
-                .name("vetis-wsgi-worker".to_string())
-                .spawn(move || {
-                    let worker = worker;
-                    while let Ok(message) = receiver.recv() {
-                        let result = worker.handle(message.request);
-                        let _ = message.response.send(result);
-                    }
-                })
-                .map_err(|error| VetisError::hook(error.to_string()))?;
-            workers.push(sender);
-        }
-
-        Ok(Self { workers, next_worker: AtomicUsize::new(0) })
-    }
-
-    async fn handle(&self, request: &Request) -> VetisResult<Response> {
-        let request = WsgiRequest {
-            method: request.method().as_str().to_string(),
-            path: request.uri().path().to_string(),
-            query_string: request.uri().query().unwrap_or_default().to_string(),
-            content_type: request
-                .headers()
-                .get(http::header::CONTENT_TYPE)
-                .and_then(|value| value.to_str().ok())
-                .unwrap_or("application/json")
-                .to_string(),
-            content_length: request
-                .headers()
-                .get(http::header::CONTENT_LENGTH)
-                .and_then(|value| value.to_str().ok())
-                .unwrap_or("0")
-                .to_string(),
-        };
-
-        let index = self.next_worker.fetch_add(1, Ordering::Relaxed) % self.workers.len();
-        let (sender, receiver) = oneshot::oneshot::<VetisResult<Response>>();
-        self.workers[index]
-            .send(WorkerMessage { request, response: sender })
-            .map_err(|error| VetisError::hook(error.to_string()))?;
-        receiver
-            .await
-            .map_err(|error| VetisError::hook(error.to_string()))?
-    }
-}
-
-/// Register a pool for an application if it has not already been initialized.
-pub(crate) fn register_pool(directory: String, target: String) -> VetisResult<()> {
-    let pools = WORKER_POOLS.get_or_init(|| Mutex::new(std::collections::HashMap::new()));
-    let mut pools = pools
-        .lock()
-        .map_err(|error| VetisError::hook(error.to_string()))?;
-    let key = (directory.clone(), target.clone());
-    if !pools.contains_key(&key) {
-        pools.insert(key, Arc::new(WsgiWorkerPool::new(directory, target)?));
-    }
-    Ok(())
 }
 
 /// Send a request to an available worker in the registered application pool.
@@ -130,7 +42,8 @@ pub(crate) async fn handle(
             .cloned()
             .ok_or_else(|| VetisError::hook("WSGI worker pool is not registered"))?
     };
-    pool.handle(request).await
+    pool.handle(request)
+        .await
 }
 
 /// WSGI worker
@@ -151,11 +64,12 @@ impl WsgiWorker {
             ));
         }
 
-        let code = fs::read_to_string(Path::new(&directory).join(format!("{module}.py")))
-            .map_err(|error| {
+        let code = fs::read_to_string(Path::new(&directory).join(format!("{module}.py"))).map_err(
+            |error| {
                 error!("Failed to read WSGI script: {error}");
                 VetisError::hook(error.to_string())
-            })?;
+            },
+        )?;
         let code = CString::new(code).map_err(|error| {
             error!("Failed to initialize WSGI script: {error}");
             VetisError::hook(error.to_string())
@@ -171,9 +85,6 @@ impl WsgiWorker {
             environ.set_item(intern!(py, "wsgi.multithread"), false)?;
             environ.set_item(intern!(py, "wsgi.multiprocess"), false)?;
             environ.set_item(intern!(py, "wsgi.run_once"), false)?;
-            environ.set_item(intern!(py, "SERVER_NAME"), "localhost")?;
-            environ.set_item(intern!(py, "SERVER_PORT"), "8080")?;
-            environ.set_item(intern!(py, "SERVER_PROTOCOL"), "HTTP/1.1")?;
             environ.set_item(intern!(py, "SERVER_SOFTWARE"), "Vetis")?;
             Ok((app.unbind(), environ.unbind()))
         })
@@ -195,6 +106,9 @@ impl WsgiWorker {
             environ.set_item(intern!(py, "wsgi.url_scheme"), "https")?;
             environ.set_item(intern!(py, "wsgi.input"), "")?;
             environ.set_item(intern!(py, "wsgi.errors"), "")?;
+            environ.set_item(intern!(py, "SERVER_NAME"), "localhost")?;
+            environ.set_item(intern!(py, "SERVER_PORT"), "8080")?;
+            environ.set_item(intern!(py, "SERVER_PROTOCOL"), "HTTP/1.1")?;
             environ.set_item(intern!(py, "REQUEST_METHOD"), request.method)?;
             environ.set_item(intern!(py, "QUERY_STRING"), request.query_string)?;
             environ.set_item(intern!(py, "PATH_INFO"), request.path)?;
@@ -216,7 +130,9 @@ impl WsgiWorker {
 
         let (status, response_headers) = status_receiver
             .try_recv()
-            .map_err(|error| VetisError::hook(format!("WSGI app did not call start_response: {error}")))?;
+            .map_err(|error| {
+                VetisError::hook(format!("WSGI app did not call start_response: {error}"))
+            })?;
         let status_code = status
             .split_whitespace()
             .next()

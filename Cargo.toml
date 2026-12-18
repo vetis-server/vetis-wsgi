@@ -1,6 +1,6 @@
 [package]
 name = "vetis-wsgi"
-version = "0.1.0"
+version = "0.1.0-beta.1"
 edition = "2024"
 authors = ["Rogerio Araújo <rogerio.araujo@gmail.com>"]
 repository = "https://github.com/vetis-server/vetis-asgi"
@@ -14,7 +14,6 @@ rust-version = "1.85.0"
 
 [features]
 default = ["runtime-tokio"]
-
 runtime-tokio = ["dep:vetis-tokio", "dep:tokio"]
 
 [dependencies]
@@ -28,5 +27,5 @@ serde = { version = "1.0.228", features = ["derive", "rc"] }
 tracing = "0.1.44"
 typetag = "0.2.22"
 tokio = { version = "1.54.1", features = ["io-util"], optional = true, default-features = false }
-vetis = { path = "../vetis/vetis" }
+vetis = { version = "0.1.7" }
 vetis-tokio = { path = "../vetis-tokio", optional = true }

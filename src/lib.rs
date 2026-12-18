@@ -51,7 +51,10 @@ impl<'a> WsgiHookConfigBuilder<'a> {
 
     /// Build the `WsgiHookConfig` with the configured settings.
     pub fn build(self) -> VetisResult<WsgiHookConfig> {
-        if self.target.is_empty() {
+        if self
+            .target
+            .is_empty()
+        {
             return Err(VetisError::config(ConfigError::Hook(
                 "Target cannot be empty".to_compact_string(),
             )));
@@ -59,8 +62,12 @@ impl<'a> WsgiHookConfigBuilder<'a> {
 
         Ok(WsgiHookConfig {
             matcher: self.matcher,
-            target: self.target.to_compact_string(),
-            code: self.code.to_compact_string(),
+            target: self
+                .target
+                .to_compact_string(),
+            code: self
+                .code
+                .to_compact_string(),
         })
     }
 }
@@ -76,7 +83,9 @@ pub struct WsgiHookConfig {
 #[typetag::serde(name = "wsgi")]
 impl HookConfig for WsgiHookConfig {
     fn matcher(&self) -> Option<&dyn MatcherConfig> {
-        self.matcher.as_ref().map(|matcher| matcher.as_ref())
+        self.matcher
+            .as_ref()
+            .map(|matcher| matcher.as_ref())
     }
 
     fn boxed_clone(&self) -> Box<dyn HookConfig> {
@@ -148,7 +157,14 @@ impl Hook for WsgiHook {
                 .config
                 .matcher()
                 .map(|config| config.boxed_matcher());
-            worker::register_pool(self.config.code.to_string(), self.config.target.to_string())?;
+            worker::pool::register_pool(
+                self.config
+                    .code
+                    .to_string(),
+                self.config
+                    .target
+                    .to_string(),
+            )?;
             Ok(())
         })
     }
@@ -164,7 +180,8 @@ impl Hook for WsgiHook {
     }
 
     fn matcher_mut(&mut self) -> Option<&mut Box<dyn Matcher>> {
-        self.matcher.as_mut()
+        self.matcher
+            .as_mut()
     }
 
     fn handle<'a>(
@@ -174,8 +191,12 @@ impl Hook for WsgiHook {
     ) -> VetisFutureResult<'a, (Request, Option<Response>)> {
         Box::pin(async move {
             let response = worker::handle(
-                self.config.code.as_str(),
-                self.config.target.as_str(),
+                self.config
+                    .code
+                    .as_str(),
+                self.config
+                    .target
+                    .as_str(),
                 &request,
             )
             .await?;

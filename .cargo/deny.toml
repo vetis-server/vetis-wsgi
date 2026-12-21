@@ -1,2 +1,10 @@
 [licenses]
-allow = ["Apache-2.0", "MIT", "Unicode-3.0", "Zlib", "ISC", "BSD-3-Clause", "LLVM-exception"]
+allow = [
+    "Apache-2.0",
+    "MIT",
+    "Unicode-3.0",
+    "Zlib",
+    "ISC",
+    "BSD-3-Clause",
+    "Apache-2.0 WITH LLVM-exception",
+]

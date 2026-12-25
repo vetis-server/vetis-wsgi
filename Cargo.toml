@@ -20,12 +20,12 @@ runtime-tokio = ["dep:vetis-tokio", "dep:tokio"]
 cel = "0.16.0"
 crossfire = "3.1.23"
 http = "1.6.0"
-hyper-body-utils = { version = "0.1.21", default-features = false }
+hyper-body-utils = { version = "0.1.22", default-features = false }
 pyo3 = "0.30.1"
 pyo3-async-runtimes = "0.30.0"
-serde = { version = "1.0.228", features = ["derive", "rc"] }
+serde = { version = "1.0.230", features = ["derive", "rc"] }
 tracing = "0.1.44"
 typetag = "0.2.22"
-tokio = { version = "1.54.1", features = ["io-util"], optional = true, default-features = false }
-vetis = { version = "0.1.8-dev.1" }
+tokio = { version = "1.55.0", features = ["io-util"], optional = true, default-features = false }
+vetis = { version = "0.1.8" }
 vetis-tokio = { version = "0.1.2-dev.1", optional = true }

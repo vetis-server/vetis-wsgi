@@ -1546,9 +1546,9 @@ dependencies = [
 
 [[package]]
 name = "vetis-matchers"
-version = "0.1.1-dev.1"
+version = "0.1.0"
 source = "registry+https://github.com/rust-lang/crates.io-index"
-checksum = "e558a6fa4d0b88784670edf954cd650d056a8f0b369f2406221b74dab98040dc"
+checksum = "50d08ff260b3c16b7bea7c1b1ad3067b7a7c822ae3e44d873942ecfc342b1a6f"
 dependencies = [
  "cel",
  "compact_str",
@@ -1563,9 +1563,9 @@ dependencies = [
 
 [[package]]
 name = "vetis-tokio"
-version = "0.1.2-dev.1"
+version = "0.1.2"
 source = "registry+https://github.com/rust-lang/crates.io-index"
-checksum = "d2d53c6e92db121145a01294f40d311926909cf0c36e41bc3f4e3e21fb01a67f"
+checksum = "d65ccf5bd679e308285f06ea7f0e1e933186c49fb159e0e95ed554407bb44154"
 dependencies = [
  "bytes",
  "cel",

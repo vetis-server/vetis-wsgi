@@ -19,19 +19,31 @@ vetis-wsgi = "0.1.0"
 WsgiHook::builder()
   .matcher(PathMatcher::new(
       PathMatcherConfig::builder()
-          .add_path("/ws*")
+          .add_path("/*")
           .build()?,
   ))
+  .directory(".")
+  .application("main:app")
   .build()?;
 ```
 
 ## vetis.yaml
 
-There's no plans to provide this kind of configuration method.
+```yaml
+name: "wsgi"
+matcher:
+  type: "path"
+  paths:
+    - "/*"
+directory: "."
+application: "main:app"
+```
 
 ### Configuration Options
 
 - **matcher**: If set, this hook will be only called if request meet the criteria defined by him, otherwise, all requests will call this hook (optional)
+- **directory**: Path to where application sources are
+- **application**: Set the application entry point with module and function, e.g. main:app
 
 ### Feature Flags
 
